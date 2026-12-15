@@ -1,12 +1,17 @@
+import asyncio
+import logging
 import os
-from contextlib import asynccontextmanager
-from typing import Literal
+from contextlib import asynccontextmanager, suppress
+from datetime import datetime
+from typing import Literal, Optional
 
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, EmailStr, StringConstraints
+from fastapi import FastAPI, Form, HTTPException
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, EmailStr, Field, StringConstraints, model_validator
 from typing_extensions import Annotated
 
-from onboarding import EventConflict, Onboarding
+from onboarding import EventConflict
+from parent_flow import FormUnavailable, ParentFlow
 
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 Phone = Annotated[str, StringConstraints(pattern=r"^\+[1-9][0-9]{7,14}$")]
@@ -24,13 +29,49 @@ class Payment(Trigger):
     event_type: Literal["payment.succeeded"]
 
 
+class ReminderSettings(BaseModel):
+    interval_minutes: int = Field(ge=1, le=1440)
+    start_minute: int = Field(ge=0, le=1439)
+    end_minute: int = Field(ge=1, le=1440)
+    max_reminders: int = Field(ge=0, le=20)
+
+    @model_validator(mode="after")
+    def daytime_window(self):
+        if self.start_minute >= self.end_minute:
+            raise ValueError("The quiet-hours configuration requires a same-day sending window.")
+        return self
+
+
+class AdvanceClock(BaseModel):
+    minutes: int = Field(ge=1, le=31 * 1440)
+
+
 def create_app(database=None):
-    onboarding = Onboarding(database or os.environ.get("ALCOVIA_DB", "alcovia.sqlite3"))
+    initial_time = os.environ.get("ALCOVIA_DEMO_START")
+    onboarding = ParentFlow(
+        database or os.environ.get("ALCOVIA_DB", "alcovia.sqlite3"),
+        int(datetime.fromisoformat(initial_time).timestamp()) if initial_time else None,
+        os.environ.get("ALCOVIA_APK_URL", "https://example.com/alcovia-demo.apk"),
+    )
+
+    async def reminders():
+        while True:
+            try:
+                await asyncio.to_thread(onboarding.tick)
+            except Exception:
+                logging.getLogger(__name__).exception("Reminder processing failed")
+            await asyncio.sleep(5)
 
     @asynccontextmanager
     async def lifespan(_app):
         onboarding.initialize()
-        yield
+        worker = asyncio.create_task(reminders())
+        try:
+            yield
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
 
     api = FastAPI(title="Alcovia Onboarding", lifespan=lifespan)
 
@@ -57,6 +98,54 @@ def create_app(database=None):
         if snapshot is None:
             raise HTTPException(status_code=404, detail="Student not found.")
         return snapshot
+
+    @api.get("/demo/admin/reminder-settings")
+    def reminder_settings():
+        return onboarding.settings()
+
+    @api.put("/demo/admin/reminder-settings")
+    def update_reminder_settings(settings: ReminderSettings):
+        return onboarding.settings(settings.model_dump())
+
+    @api.post("/demo/admin/clock/advance")
+    def advance_clock(change: AdvanceClock):
+        now = onboarding.tick(change.minutes)
+        return {"now": now}
+
+    def render_form(token, data=None):
+        try:
+            result = onboarding.parent_form(token, data)
+        except FormUnavailable:
+            return HTMLResponse("This onboarding link is invalid or has expired.", status_code=404,
+                                headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+        body = "<p>Thanks. Your onboarding form has been submitted.</p>"
+        if not result["submitted"]:
+            body = """
+                <h1>Parent onboarding</h1>
+                <form method="post">
+                  <label>Student name <input name="student_name" required maxlength="128"></label>
+                  <label>Student mobile (optional, include country code)
+                    <input name="student_phone" type="tel" placeholder="+919876543210">
+                  </label>
+                  <button type="submit">Submit</button>
+                </form>
+            """
+        return HTMLResponse(
+            '<!doctype html><html lang="en"><meta charset="utf-8"><title>Alcovia onboarding</title>'
+            f"<main>{body}</main></html>",
+            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        )
+
+    @api.get("/parent/{token}", response_class=HTMLResponse)
+    def open_parent_form(token: str):
+        return render_form(token)
+
+    @api.post("/parent/{token}", response_class=HTMLResponse)
+    def submit_parent_form(
+        token: str, student_name: Annotated[Identifier, Form()],
+        student_phone: Annotated[Optional[Phone], Form()] = None,
+    ):
+        return render_form(token, {"student_name": student_name, "student_phone": student_phone})
 
     return api
 
