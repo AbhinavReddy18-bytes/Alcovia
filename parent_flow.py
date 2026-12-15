@@ -67,7 +67,7 @@ class ParentFlow(Onboarding):
                 self.on_enrollment(connection, row["student_id"])
 
     def now(self, connection):
-        demo = connection.execute("SELECT current_time FROM demo_clock").fetchone()
+        demo = connection.execute("SELECT demo_clock.current_time FROM demo_clock").fetchone()
         return demo["current_time"] if demo else utc_now()
 
     def config(self, connection):
