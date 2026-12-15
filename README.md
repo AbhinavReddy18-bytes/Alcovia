@@ -1,16 +1,31 @@
 # Alcovia
 
-Run locally with Python 3.11 or 3.13 (CI uses 3.11).
+I built a FastAPI and SQLite demo that takes a student from payment or a trial grant through parent onboarding, first login, and adaptive in-app questions.
+
+## Run locally
+
+I tested on Python 3.13 on macOS. GitHub Actions runs on Python 3.11. Use either version from the repository folder.
 
 ```sh
-python3.11 -m venv .venv  # use python3.13 if you installed 3.13
+python3.13 -m venv .venv  # python3.11 also works
 source .venv/bin/activate
-pip install -r requirements.txt
-ALCOVIA_DEMO_START=2026-12-15T18:00:00+05:30 uvicorn app:app --no-access-log
+python -m pip install -r requirements.txt
+ALCOVIA_DB="$(mktemp -d)/alcovia-demo.sqlite3" \
+ALCOVIA_DEMO_START=2026-12-15T18:00:00+05:30 \
+python -m uvicorn app:app --no-access-log
 ```
 
-Open the [admin panel](http://127.0.0.1:8000/demo/admin) for the pipeline, outbox, trial grants, configuration, and demo clock. Use [API docs](http://127.0.0.1:8000/docs). With fictional contacts, trigger a payment or trial and open the parent link from the student’s notification history. Advance the demo clock by 240 minutes to 10 p.m. IST, then by 600 minutes to 8 a.m. The reminder appears at 8 a.m. Submit the form to queue APK messages, then simulate a successful Android login with the demo first-login endpoint. In production, the Android authentication backend would emit this event after successful login. An APK link click is insufficient to confirm installation. Set `ALCOVIA_APK_URL` to use a real build.
+## Try the demo
 
-After simulating first login, open the [student onboarding page for `mac-test-student`](http://127.0.0.1:8000/demo/app/students/mac-test-student/onboarding). The link requires the app to be running locally and that student ID to exist. For another student, replace `mac-test-student` in the URL with their ID. Edit questions and their conditions through the demo admin API. The student keeps the question tree they started with. Branching uses stored answers and deterministic rules. An LLM could draft copy for review.
+1. Create `mac-test-student` with a mock payment or a trial grant. Use fictional contacts. [API docs](http://127.0.0.1:8000/docs) · [Admin panel](http://127.0.0.1:8000/demo/admin)
+2. In the admin panel, advance the clock by **240 minutes** to **10 p.m. IST**, then by **600 minutes** to **8 a.m. IST**. The reminder I queued overnight appears in the student’s notification history at 8 a.m.
+3. Open the parent form from that history and submit it. This queues the mock APK messages. Simulate a successful login with `POST /demo/app/students/{student_id}/first-login`, then open the student page. For a different student, use their ID in the URL. [Student onboarding](http://127.0.0.1:8000/demo/app/students/mac-test-student/onboarding)
 
-SQLite preserves the clock, stage, and notification history across restarts. One enrollment per student ID. Parent links expire after seven days. By default, three reminders go out before the next due check escalates to the CRO. Before triggering a notification, use the mock delivery API to simulate failures for a recipient and channel. The worker retries after 5 and 15 minutes, respects quiet hours, and records attempts in notification history. Demo routes are for local use. Run `python -m unittest discover -s tests -v` to verify the HTTP flows.
+## Assumptions I made
+
+- I use one enrollment per student ID, expire parent links after seven days, and default to three reminders before escalating to the CRO at the next due check. SQLite preserves the clock, stage, and notification history across restarts.
+- I use saved answers and editable rules to decide which question comes next. Each student keeps the version of the question tree they started with.
+- I use a mock outbox and a placeholder APK URL. Set `ALCOVIA_APK_URL` to point to a real build. I treat first successful login as the activation event. The demo routes are for local use.
+- I added a mock delivery endpoint to simulate failures for a recipient and channel. Retries wait 5 and then 15 minutes, respect quiet hours, and appear in notification history.
+
+Run `python -m unittest discover -s tests -v` to verify the HTTP flows.
