@@ -2,6 +2,8 @@
 
 I built a FastAPI and SQLite demo that takes a student from payment or a trial grant through parent onboarding, first login, and adaptive in-app questions.
 
+[Watch my Loom walkthrough](https://www.loom.com/share/8eebe391020b4177805c3a41579f97de)
+
 ## Run locally
 
 I tested on Python 3.13 on macOS. GitHub Actions runs on Python 3.11. Use either version from the repository folder.
