@@ -40,6 +40,21 @@ CREATE TABLE IF NOT EXISTS message_links (
     message_id INTEGER PRIMARY KEY REFERENCES outbox(id),
     link TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS paused_students (
+    student_id TEXT PRIMARY KEY REFERENCES enrollments(student_id)
+);
+CREATE TABLE IF NOT EXISTS stage_times (
+    student_id TEXT PRIMARY KEY REFERENCES enrollments(student_id),
+    entered_at INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS record_stage_change AFTER UPDATE OF stage ON enrollments
+WHEN OLD.stage <> NEW.stage
+BEGIN
+    INSERT INTO stage_times VALUES (
+        NEW.student_id,
+        COALESCE((SELECT demo_clock.current_time FROM demo_clock), unixepoch('now'))
+    ) ON CONFLICT(student_id) DO UPDATE SET entered_at = excluded.entered_at;
+END;
 CREATE TABLE IF NOT EXISTS scheduled_messages (
     message_id INTEGER PRIMARY KEY REFERENCES outbox(id),
     due_at INTEGER NOT NULL
@@ -119,6 +134,7 @@ class ParentFlow(Onboarding):
     def on_enrollment(self, connection, student_id):
         now = self.now(connection)
         config = self.config(connection)
+        connection.execute("INSERT OR IGNORE INTO stage_times VALUES (?, ?)", (student_id, now))
         delivery = eligible_time(now, config["start_minute"], config["end_minute"])
         token = secrets.token_urlsafe(32)
         connection.execute(
@@ -136,7 +152,7 @@ class ParentFlow(Onboarding):
             connection.execute(
                 "UPDATE parent_forms SET last_contact = ? WHERE student_id IN ("
                 "SELECT o.student_id FROM outbox o JOIN scheduled_messages s ON s.message_id = o.id "
-                "WHERE o.template = 'parent_onboarding' AND o.status = 'scheduled' AND s.due_at <= ?)",
+                "WHERE o.template = 'parent_onboarding' AND o.status = 'scheduled' AND s.due_at <= ? AND o.student_id NOT IN (SELECT student_id FROM paused_students))",
                 (now, now),
             )
             connection.execute(
@@ -165,21 +181,23 @@ class ParentFlow(Onboarding):
             connection.execute(
                 "UPDATE parent_forms SET last_contact = ? WHERE student_id IN ("
                 "SELECT o.student_id FROM outbox o JOIN scheduled_messages s ON s.message_id = o.id "
-                "WHERE o.template = 'parent_onboarding' AND o.status = 'scheduled' AND s.due_at <= ?)",
+                "WHERE o.template = 'parent_onboarding' AND o.status = 'scheduled' AND s.due_at <= ? AND o.student_id NOT IN (SELECT student_id FROM paused_students))",
                 (now, now),
             )
             connection.execute(
                 "UPDATE install_followups SET last_contact = ? WHERE first_login_at IS NULL AND student_id IN ("
                 "SELECT o.student_id FROM outbox o JOIN scheduled_messages s ON s.message_id = o.id "
-                "WHERE o.template = 'app_download' AND o.status = 'scheduled' AND s.due_at <= ?)",
+                "WHERE o.template = 'app_download' AND o.status = 'scheduled' AND s.due_at <= ? AND o.student_id NOT IN (SELECT student_id FROM paused_students))",
                 (now, now),
             )
             connection.execute(
-                "UPDATE outbox SET status = 'mock_queued' WHERE status = 'scheduled' AND id IN "
+                "UPDATE outbox SET status = 'mock_queued' WHERE status = 'scheduled' "
+                "AND student_id NOT IN (SELECT student_id FROM paused_students) AND id IN "
                 "(SELECT message_id FROM scheduled_messages WHERE due_at <= ?)", (now,),
             )
             pending = connection.execute(
                 "SELECT * FROM parent_forms WHERE submitted_at IS NULL AND escalated_at IS NULL "
+                "AND student_id NOT IN (SELECT student_id FROM paused_students) "
                 "AND (last_contact + ? <= ? OR expires_at <= ?)",
                 (config["interval_minutes"] * 60, now, now),
             ).fetchall()
@@ -208,6 +226,7 @@ class ParentFlow(Onboarding):
     def send_install_followups(self, connection, now, config):
         pending = connection.execute(
             "SELECT f.* FROM install_followups f WHERE first_login_at IS NULL AND escalated_at IS NULL "
+            "AND f.student_id NOT IN (SELECT student_id FROM paused_students) "
             "AND last_contact + ? <= ? AND NOT EXISTS (SELECT 1 FROM outbox o "
             "WHERE o.student_id = f.student_id AND o.template = 'app_download' AND o.status = 'scheduled')",
             (config["interval_minutes"] * 60, now),
@@ -262,7 +281,7 @@ class ParentFlow(Onboarding):
             )
             connection.execute(
                 "UPDATE outbox SET status = 'cancelled' WHERE student_id = ? "
-                "AND template = 'app_download' AND status = 'scheduled'", (student_id,),
+                "AND template LIKE 'app_download%' AND status = 'scheduled'", (student_id,),
             )
             return {"recorded": True, "first_login_at": now}
 
@@ -287,14 +306,19 @@ class ParentFlow(Onboarding):
                 (now, data["student_name"], data["student_phone"], student_id),
             )
             connection.execute("UPDATE enrollments SET stage = 'awaiting_first_login' WHERE student_id = ?", (student_id,))
+            connection.execute(
+                "UPDATE outbox SET status = 'cancelled' WHERE student_id = ? "
+                "AND template LIKE 'parent_onboarding%' AND status = 'scheduled'", (student_id,),
+            )
             parent = next(row["recipient"] for row in self.contacts(connection, student_id) if row["channel"] == "sms")
             config = self.config(connection)
             delivery = eligible_time(now, config["start_minute"], config["end_minute"])
+            paused = connection.execute("SELECT 1 FROM paused_students WHERE student_id = ?", (student_id,)).fetchone()
             connection.execute(
                 "INSERT INTO install_followups (student_id, last_contact) VALUES (?, ?)", (student_id, delivery)
             )
             for role, phone in (("parent", parent), ("student", data["student_phone"])):
                 if phone:
                     self.message(connection, student_id, role, "sms", phone, "app_download",
-                                 self.apk_url, delivery if delivery > now else None)
+                                 self.apk_url, delivery if delivery > now or paused else None)
             return {"submitted": True}

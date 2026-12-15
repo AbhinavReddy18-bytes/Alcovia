@@ -4,13 +4,16 @@ import logging
 import os
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime
+from urllib.parse import urlencode
+from uuid import uuid4
 from typing import Literal, Optional
 
 from fastapi import FastAPI, Form, HTTPException
-from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, EmailStr, Field, StringConstraints, model_validator
+from fastapi.responses import HTMLResponse, RedirectResponse
+from pydantic import BaseModel, EmailStr, Field, StringConstraints, ValidationError, model_validator
 from typing_extensions import Annotated
 
+from admin import Admin, page
 from onboarding import EventConflict
 from parent_flow import FormUnavailable, LoginTooEarly, ParentFlow, StudentNotFound
 
@@ -63,6 +66,7 @@ def create_app(database=None):
     )
 
     questions = QuestionFlow(onboarding)
+    admin = Admin(onboarding)
 
     async def reminders():
         while True:
@@ -131,6 +135,68 @@ def create_app(database=None):
             raise HTTPException(status_code=404, detail="Student not found.") from error
         except LoginTooEarly as error:
             raise HTTPException(status_code=409, detail="The parent form must be submitted first.") from error
+
+    def admin_redirect(feedback, student=None):
+        query = {"feedback": feedback}
+        if student:
+            query["student"] = student
+        return RedirectResponse("/demo/admin?" + urlencode(query), status_code=303)
+
+    @api.get("/demo/admin", response_class=HTMLResponse)
+    def admin_panel(student: Optional[str] = None, feedback: str = ""):
+        now, rows = admin.pipeline()
+        details = onboarding.snapshot(student) if student else None
+        if student and details is None:
+            feedback = "Student not found."
+        return HTMLResponse(page(now, rows, details, onboarding.settings(), questions.config(), feedback),
+                            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+    @api.post("/demo/admin/trial")
+    def admin_trial(student_id: Annotated[str, Form()], parent_email: Annotated[str, Form()],
+                    parent_phone: Annotated[str, Form()], cro_email: Annotated[str, Form()]):
+        try:
+            event = Trigger(event_id=uuid4().hex, student_id=student_id, parent_email=parent_email,
+                            parent_phone=parent_phone, cro_email=cro_email)
+        except ValidationError:
+            return admin_redirect("Enter a student ID, valid email addresses, and a mobile number with country code.")
+        result = start("trial", event)
+        return admin_redirect("Trial granted." if result["created"] else "This student is already enrolled.",
+                              event.student_id)
+
+    @api.post("/demo/admin/reminders")
+    def admin_reminders(interval_minutes: Annotated[int, Form()], start_minute: Annotated[int, Form()],
+                        end_minute: Annotated[int, Form()], max_reminders: Annotated[int, Form()]):
+        try:
+            settings = ReminderSettings(interval_minutes=interval_minutes, start_minute=start_minute,
+                                        end_minute=end_minute, max_reminders=max_reminders)
+        except ValidationError:
+            return admin_redirect("Check the reminder interval, sending window, and reminder limit.")
+        onboarding.settings(settings.model_dump())
+        return admin_redirect("Reminder settings saved.")
+
+    @api.post("/demo/admin/questions")
+    def admin_questions(tree: Annotated[str, Form()]):
+        try:
+            parsed = QuestionTree.model_validate_json(tree)
+        except ValidationError as error:
+            return admin_redirect(f"Question tree could not be saved. {error.errors()[0]['msg']}")
+        questions.config(parsed)
+        return admin_redirect("Question tree saved for new sessions.")
+
+    @api.post("/demo/admin/advance")
+    def admin_advance(minutes: Annotated[int, Form(ge=1, le=31 * 1440)]):
+        onboarding.tick(minutes)
+        return admin_redirect("Demo clock advanced.")
+
+    @api.post("/demo/admin/automation")
+    def admin_automation(student: Annotated[str, Form()], action: Annotated[Literal["pause", "resume", "resend"], Form()]):
+        if action == "resend":
+            message = "Resend recorded." if admin.resend(student) else "No active link is available to resend."
+        elif admin.pause(student, action == "pause"):
+            message = "Automation paused." if action == "pause" else "Automation resumed."
+        else:
+            message = "Student not found."
+        return admin_redirect(message, student)
 
     @api.get("/demo/admin/question-tree")
     def question_tree():

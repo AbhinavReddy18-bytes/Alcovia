@@ -273,3 +273,43 @@ class OnboardingSmokeTest(unittest.TestCase):
                 self.assertEqual(answer(base, second, "exam", "yes")[1]["question"]["id"], "exam_goal")
                 self.assertEqual(answer(base, second, "exam_goal", "plan")[1]["question"]["prompt"],
                                  tree["questions"][2]["prompt"])
+
+    def test_admin_panel_operations(self):
+        panel = "/demo/admin"
+        with tempfile.TemporaryDirectory() as folder:
+            with server(Path(folder) / "admin.sqlite3") as base:
+                status, html = request(base, panel)
+                self.assertEqual(status, 200)
+                self.assertIn("No students yet.", html)
+                status, html = request(base, panel + "/trial", {
+                    "student_id": "admin-student", "parent_email": "parent@example.com",
+                    "parent_phone": "+15551234567", "cro_email": "cro@example.com",
+                }, form=True)
+                self.assertEqual(status, 200)
+                self.assertIn("Trial granted.", html)
+                self.assertIn("Notification history", html)
+                self.assertIn("Awaiting parent form", html)
+                self.assertIn("Open link", html)
+                _, html = request(base, panel + "/reminders", {
+                    "interval_minutes": 120, "start_minute": 480, "end_minute": 1200, "max_reminders": 1,
+                }, form=True)
+                self.assertIn("Reminder settings saved.", html)
+                request(base, panel + "/automation", {"student": "admin-student", "action": "pause"}, form=True)
+                request(base, panel + "/advance", {"minutes": 120}, form=True)
+                path = panel + "/students/admin-student"
+                self.assertEqual(len(request(base, path)[1]["notifications"]), 3)
+                request(base, panel + "/automation", {"student": "admin-student", "action": "resume"}, form=True)
+                request(base, panel + "/advance", {"minutes": 1}, form=True)
+                self.assertEqual(len(request(base, path)[1]["notifications"]), 6)
+                request(base, panel + "/advance", {"minutes": 120}, form=True)
+                self.assertIn("Parent form escalated", request(base, panel)[1])
+                _, html = request(base, panel + "/automation", {
+                    "student": "admin-student", "action": "resend",
+                }, form=True)
+                self.assertIn("Resend recorded.", html)
+                self.assertEqual(len(request(base, path)[1]["notifications"]), 9)
+                config = request(base, panel + "/question-tree")[1]
+                config["questions"][0]["prompt"] = "Are you studying for an exam?"
+                _, html = request(base, panel + "/questions", {"tree": json.dumps(config)}, form=True)
+                self.assertIn("Question tree saved", html)
+                self.assertEqual(request(base, panel + "/question-tree")[1], config)
