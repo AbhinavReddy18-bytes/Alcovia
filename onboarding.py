@@ -76,7 +76,11 @@ class Onboarding:
                         (student_id, "cro", "email", cro_email, "cro_new_onboarding"),
                     ],
                 )
+                self.on_enrollment(connection, student_id)
             return {"student_id": student_id, "created": created}
+
+    def on_enrollment(self, connection, student_id):
+        pass
 
     def snapshot(self, student_id):
         with closing(self.connect()) as connection, connection:
@@ -87,7 +91,8 @@ class Onboarding:
             if enrollment is None:
                 return None
             notifications = connection.execute(
-                "SELECT * FROM outbox WHERE student_id = ? ORDER BY id", (student_id,)
+                "SELECT o.*, m.link FROM outbox o LEFT JOIN message_links m ON m.message_id = o.id "
+                "WHERE o.student_id = ? ORDER BY o.id", (student_id,)
             )
             return {
                 "enrollment": dict(enrollment),
