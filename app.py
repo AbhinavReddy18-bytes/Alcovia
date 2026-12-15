@@ -10,7 +10,7 @@ from typing import Literal, Optional
 
 from fastapi import FastAPI, Form, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse
-from pydantic import BaseModel, EmailStr, Field, StringConstraints, ValidationError, model_validator
+from pydantic import BaseModel, BeforeValidator, EmailStr, Field, StringConstraints, ValidationError, model_validator
 from typing_extensions import Annotated
 
 from admin import Admin, page
@@ -21,6 +21,15 @@ from questions import Key, QuestionConflict, QuestionFlow, QuestionTree
 
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 Phone = Annotated[str, StringConstraints(pattern=r"^\+[1-9][0-9]{7,14}$")]
+
+
+def blank_phone_to_none(value):
+    if isinstance(value, str):
+        return value.strip() or None
+    return value
+
+
+OptionalFormPhone = Annotated[Optional[Phone], BeforeValidator(blank_phone_to_none)]
 
 
 class Trigger(BaseModel):
@@ -295,7 +304,7 @@ def create_app(database=None):
     @api.post("/parent/{token}", response_class=HTMLResponse)
     def submit_parent_form(
         token: str, student_name: Annotated[Identifier, Form()],
-        student_phone: Annotated[Optional[Phone], Form()] = None,
+        student_phone: Annotated[OptionalFormPhone, Form()] = None,
     ):
         return render_form(token, {"student_name": student_name, "student_phone": student_phone})
 

@@ -201,7 +201,12 @@ class OnboardingSmokeTest(unittest.TestCase):
                 self.assertEqual(request(base, login, {})[0], 409)
                 outbox = request(base, path)[1]["notifications"]
                 link = next(row["link"] for row in outbox if row["channel"] == "sms")
-                self.assertEqual(request(base, link, {"student_name": "Demo"}, form=True)[0], 200)
+                self.assertEqual(request(base, link, {
+                    "student_name": "Demo", "student_phone": "invalid",
+                }, form=True)[0], 422)
+                self.assertEqual(request(base, link, {
+                    "student_name": "Demo", "student_phone": "",
+                }, form=True)[0], 200)
                 request(base, clock, {"minutes": 240})
                 self.assertEqual(len(request(base, path)[1]["notifications"]), 4)
             with server(database) as base:
