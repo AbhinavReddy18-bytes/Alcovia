@@ -179,4 +179,45 @@ class OnboardingSmokeTest(unittest.TestCase):
                 )
                 request(base, clock, {"minutes": 7 * 1440})
                 self.assertEqual(request(base, link)[0], 404)
-                self.assertEqual(len(request(base, path)[1]["notifications"]), 9)
+                self.assertEqual(len([
+                    row for row in request(base, path)[1]["notifications"]
+                    if row["template"].startswith("parent_")
+                ]), 6)
+
+    def test_install_reminder_rollover_and_first_login(self):
+        trial = {
+            "event_id": "install-trial", "student_id": "install-student",
+            "parent_email": "parent@example.com", "parent_phone": "+15551234567",
+            "cro_email": "cro@example.com",
+        }
+        path = "/demo/admin/students/install-student"
+        clock = "/demo/admin/clock/advance"
+        login = "/demo/app/students/install-student/first-login"
+        with tempfile.TemporaryDirectory() as folder:
+            database = Path(folder) / "install.sqlite3"
+            with server(database, start="2026-12-15T18:00:00+05:30") as base:
+                self.assertEqual(request(base, login, {})[0], 404)
+                self.assertEqual(request(base, "/demo/admin/trials", trial)[0], 200)
+                self.assertEqual(request(base, login, {})[0], 409)
+                outbox = request(base, path)[1]["notifications"]
+                link = next(row["link"] for row in outbox if row["channel"] == "sms")
+                self.assertEqual(request(base, link, {"student_name": "Demo"}, form=True)[0], 200)
+                request(base, clock, {"minutes": 240})
+                self.assertEqual(len(request(base, path)[1]["notifications"]), 4)
+            with server(database) as base:
+                request(base, clock, {"minutes": 599})
+                self.assertEqual(len(request(base, path)[1]["notifications"]), 4)
+                request(base, clock, {"minutes": 1})
+                snapshot = request(base, path)[1]
+                self.assertCountEqual([
+                    row["recipient_role"] for row in snapshot["notifications"]
+                    if row["template"] == "install_reminder_1"
+                ], ["parent", "cro"])
+                recorded = request(base, login, {})[1]
+                self.assertTrue(recorded["recorded"])
+            with server(database) as base:
+                self.assertEqual(request(base, login, {}), (200, dict(recorded, recorded=False)))
+                request(base, clock, {"minutes": 1440})
+                snapshot = request(base, path)[1]
+                self.assertEqual(snapshot["enrollment"]["stage"], "awaiting_in_app_onboarding")
+                self.assertEqual(len(snapshot["notifications"]), 6)

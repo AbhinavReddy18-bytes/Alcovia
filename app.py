@@ -11,7 +11,7 @@ from pydantic import BaseModel, EmailStr, Field, StringConstraints, model_valida
 from typing_extensions import Annotated
 
 from onboarding import EventConflict
-from parent_flow import FormUnavailable, ParentFlow
+from parent_flow import FormUnavailable, LoginTooEarly, ParentFlow, StudentNotFound
 
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 Phone = Annotated[str, StringConstraints(pattern=r"^\+[1-9][0-9]{7,14}$")]
@@ -111,6 +111,15 @@ def create_app(database=None):
     def advance_clock(change: AdvanceClock):
         now = onboarding.tick(change.minutes)
         return {"now": now}
+
+    @api.post("/demo/app/students/{student_id}/first-login")
+    def first_login(student_id: str):
+        try:
+            return onboarding.first_login(student_id)
+        except StudentNotFound as error:
+            raise HTTPException(status_code=404, detail="Student not found.") from error
+        except LoginTooEarly as error:
+            raise HTTPException(status_code=409, detail="The parent form must be submitted first.") from error
 
     def render_form(token, data=None):
         try:

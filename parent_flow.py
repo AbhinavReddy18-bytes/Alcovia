@@ -29,6 +29,13 @@ CREATE TABLE IF NOT EXISTS parent_forms (
     student_phone TEXT,
     escalated_at INTEGER
 );
+CREATE TABLE IF NOT EXISTS install_followups (
+    student_id TEXT PRIMARY KEY REFERENCES enrollments(student_id),
+    last_contact INTEGER NOT NULL,
+    reminders_sent INTEGER NOT NULL DEFAULT 0,
+    first_login_at INTEGER,
+    escalated_at INTEGER
+);
 CREATE TABLE IF NOT EXISTS message_links (
     message_id INTEGER PRIMARY KEY REFERENCES outbox(id),
     link TEXT NOT NULL
@@ -38,6 +45,14 @@ CREATE TABLE IF NOT EXISTS scheduled_messages (
     due_at INTEGER NOT NULL
 );
 """
+
+
+class StudentNotFound(Exception):
+    pass
+
+
+class LoginTooEarly(Exception):
+    pass
 
 
 class FormUnavailable(Exception):
@@ -65,6 +80,11 @@ class ParentFlow(Onboarding):
             ).fetchall()
             for row in waiting:
                 self.on_enrollment(connection, row["student_id"])
+            connection.execute(
+                "INSERT OR IGNORE INTO install_followups (student_id, last_contact) "
+                "SELECT e.student_id, ? FROM enrollments e WHERE e.stage = 'awaiting_first_login'",
+                (self.now(connection),),
+            )
 
     def now(self, connection):
         demo = connection.execute("SELECT demo_clock.current_time FROM demo_clock").fetchone()
@@ -149,6 +169,12 @@ class ParentFlow(Onboarding):
                 (now, now),
             )
             connection.execute(
+                "UPDATE install_followups SET last_contact = ? WHERE first_login_at IS NULL AND student_id IN ("
+                "SELECT o.student_id FROM outbox o JOIN scheduled_messages s ON s.message_id = o.id "
+                "WHERE o.template = 'app_download' AND o.status = 'scheduled' AND s.due_at <= ?)",
+                (now, now),
+            )
+            connection.execute(
                 "UPDATE outbox SET status = 'mock_queued' WHERE status = 'scheduled' AND id IN "
                 "(SELECT message_id FROM scheduled_messages WHERE due_at <= ?)", (now,),
             )
@@ -176,7 +202,69 @@ class ParentFlow(Onboarding):
                         "UPDATE parent_forms SET last_contact = ?, reminders_sent = ? WHERE student_id = ?",
                         (now, number, student_id),
                     )
+            self.send_install_followups(connection, now, config)
             return now
+
+    def send_install_followups(self, connection, now, config):
+        pending = connection.execute(
+            "SELECT f.* FROM install_followups f WHERE first_login_at IS NULL AND escalated_at IS NULL "
+            "AND last_contact + ? <= ? AND NOT EXISTS (SELECT 1 FROM outbox o "
+            "WHERE o.student_id = f.student_id AND o.template = 'app_download' AND o.status = 'scheduled')",
+            (config["interval_minutes"] * 60, now),
+        ).fetchall()
+        for followup in pending:
+            student_id = followup["student_id"]
+            number = followup["reminders_sent"] + 1
+            contacts = self.contacts(connection, student_id)
+            cro = next(contact for contact in contacts if contact["recipient_role"] == "cro")
+            if number > config["max_reminders"]:
+                self.message(connection, student_id, "cro", cro["channel"], cro["recipient"], "install_escalation")
+                connection.execute(
+                    "UPDATE install_followups SET escalated_at = ? WHERE student_id = ?", (now, student_id)
+                )
+                continue
+            template = f"install_reminder_{number}"
+            self.message(connection, student_id, "cro", cro["channel"], cro["recipient"], template)
+            downloads = connection.execute(
+                "SELECT o.*, m.link FROM outbox o JOIN message_links m ON m.message_id = o.id "
+                "WHERE o.student_id = ? AND o.template = 'app_download'", (student_id,),
+            ).fetchall()
+            for recipient in downloads:
+                self.message(connection, student_id, recipient["recipient_role"], recipient["channel"],
+                             recipient["recipient"], template, recipient["link"])
+            connection.execute(
+                "UPDATE install_followups SET last_contact = ?, reminders_sent = ? WHERE student_id = ?",
+                (now, number, student_id),
+            )
+
+    def first_login(self, student_id):
+        with closing(self.connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            enrollment = connection.execute(
+                "SELECT stage FROM enrollments WHERE student_id = ?", (student_id,)
+            ).fetchone()
+            if enrollment is None:
+                raise StudentNotFound
+            followup = connection.execute(
+                "SELECT first_login_at FROM install_followups WHERE student_id = ?", (student_id,)
+            ).fetchone()
+            if followup is None:
+                raise LoginTooEarly
+            first_login_at = followup["first_login_at"]
+            if first_login_at is not None:
+                return {"recorded": False, "first_login_at": first_login_at}
+            now = self.now(connection)
+            connection.execute(
+                "UPDATE install_followups SET first_login_at = ? WHERE student_id = ?", (now, student_id)
+            )
+            connection.execute(
+                "UPDATE enrollments SET stage = 'awaiting_in_app_onboarding' WHERE student_id = ?", (student_id,)
+            )
+            connection.execute(
+                "UPDATE outbox SET status = 'cancelled' WHERE student_id = ? "
+                "AND template = 'app_download' AND status = 'scheduled'", (student_id,),
+            )
+            return {"recorded": True, "first_login_at": now}
 
     def parent_form(self, token, data=None):
         with closing(self.connect()) as connection, connection:
@@ -202,6 +290,9 @@ class ParentFlow(Onboarding):
             parent = next(row["recipient"] for row in self.contacts(connection, student_id) if row["channel"] == "sms")
             config = self.config(connection)
             delivery = eligible_time(now, config["start_minute"], config["end_minute"])
+            connection.execute(
+                "INSERT INTO install_followups (student_id, last_contact) VALUES (?, ?)", (student_id, delivery)
+            )
             for role, phone in (("parent", parent), ("student", data["student_phone"])):
                 if phone:
                     self.message(connection, student_id, role, "sms", phone, "app_download",
