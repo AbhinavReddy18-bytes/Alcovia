@@ -10,15 +10,17 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from urllib.parse import urlencode
+from datetime import datetime
 
 
 @contextmanager
-def server(database):
+def server(database, start="2026-12-15T10:00:00+05:30"):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     base_url = f"http://127.0.0.1:{port}"
-    environment = dict(os.environ, ALCOVIA_DB=str(database))
+    environment = dict(os.environ, ALCOVIA_DB=str(database), ALCOVIA_DEMO_START=start)
     with tempfile.TemporaryFile() as logs:
         process = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "app:app", "--port", str(port)],
@@ -54,15 +56,22 @@ def server(database):
                     process.wait()
 
 
-def request(base_url, path, payload=None):
-    data = None if payload is None else json.dumps(payload).encode()
-    http_request = Request(base_url + path, data, {"Content-Type": "application/json"})
+def request(base_url, path, payload=None, method=None, form=False):
+    data = None if payload is None else (urlencode(payload) if form else json.dumps(payload)).encode()
+    content_type = "application/x-www-form-urlencoded" if form else "application/json"
+    http_request = Request(base_url + path, data, {"Content-Type": content_type}, method=method)
+
+    def read(response):
+        if response.headers.get_content_type() == "application/json":
+            return json.load(response)
+        return response.read().decode()
+
     try:
         with urlopen(http_request, timeout=2) as response:
-            return response.status, json.load(response)
+            return response.status, read(response)
     except HTTPError as error:
         with error:
-            return error.code, json.load(error)
+            return error.code, read(error)
 
 
 class OnboardingSmokeTest(unittest.TestCase):
@@ -120,3 +129,54 @@ class OnboardingSmokeTest(unittest.TestCase):
                             ("cro", "email", trial["cro_email"], "mock_queued"),
                         ],
                     )
+
+    def test_parent_form_quiet_hours_escalation_and_expiry(self):
+        trial = {
+            "event_id": "trial-2", "student_id": "student",
+            "parent_email": "parent@example.com", "parent_phone": "+15551234567",
+            "cro_email": "cro@example.com",
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            database = Path(folder) / "forms.sqlite3"
+            with server(database, start="2026-12-15T18:00:00+05:30") as base:
+                self.assertEqual(request(base, "/demo/admin/trials", trial)[0], 200)
+                path = "/demo/admin/students/student"
+                clock = "/demo/admin/clock/advance"
+                settings = "/demo/admin/reminder-settings"
+                config = request(base, settings)[1]
+                self.assertEqual(config["interval_minutes"], 240)
+                self.assertEqual(request(base, settings, dict(config, max_reminders=1), method="PUT")[0], 200)
+                original = request(base, path)[1]["notifications"]
+                link = next(row["link"] for row in original if row["channel"] == "sms")
+                self.assertEqual({row["link"] for row in original if row["recipient_role"] == "parent"}, {link})
+                self.assertIn("Parent onboarding", request(base, link)[1])
+                self.assertEqual(request(base, "/parent/invalid")[0], 404)
+                self.assertEqual(request(base, clock, {"minutes": 240})[0], 200)
+                self.assertEqual(len(request(base, path)[1]["notifications"]), 3)
+
+            with server(database) as base:
+                path = "/demo/admin/students/student"
+                clock = "/demo/admin/clock/advance"
+                request(base, clock, {"minutes": 599})
+                self.assertEqual(len(request(base, path)[1]["notifications"]), 3)
+                instant = request(base, clock, {"minutes": 1})[1]["now"]
+                self.assertEqual(instant, int(datetime.fromisoformat("2026-12-16T08:00:00+05:30").timestamp()))
+                messages = request(base, path)[1]["notifications"]
+                self.assertEqual(len(messages), 6)
+                self.assertEqual({row["template"] for row in messages[3:]}, {"parent_form_reminder_1"})
+                request(base, clock, {"minutes": 240})
+                request(base, clock, {"minutes": 240})
+                messages = request(base, path)[1]["notifications"]
+                self.assertEqual([row["template"] for row in messages[6:]], ["parent_form_escalation"])
+                fields = {"student_name": "Demo Student", "student_phone": "+15551234568"}
+                for _ in range(2):
+                    self.assertIn("has been submitted", request(base, link, fields, form=True)[1])
+                snapshot = request(base, path)[1]
+                self.assertEqual(snapshot["enrollment"]["stage"], "awaiting_first_login")
+                self.assertCountEqual(
+                    [row["recipient_role"] for row in snapshot["notifications"] if row["template"] == "app_download"],
+                    ["parent", "student"],
+                )
+                request(base, clock, {"minutes": 7 * 1440})
+                self.assertEqual(request(base, link)[0], 404)
+                self.assertEqual(len(request(base, path)[1]["notifications"]), 9)
