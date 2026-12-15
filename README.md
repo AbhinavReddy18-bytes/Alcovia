@@ -11,4 +11,6 @@ ALCOVIA_DEMO_START=2026-12-15T18:00:00+05:30 uvicorn app:app --no-access-log
 
 Open [API docs](http://127.0.0.1:8000/docs). With fictional contacts, trigger a payment or trial and open the parent link from the student’s notification history. Advance the demo clock by 240 minutes to 10 p.m. IST, then by 600 minutes to 8 a.m. The reminder appears at 8 a.m. Submit the form to queue APK messages, then simulate a successful Android login with the demo first-login endpoint. In production, the Android authentication backend would emit this event after successful login. An APK link click is insufficient to confirm installation. Set `ALCOVIA_APK_URL` to use a real build.
 
+After login, open `/demo/app/students/{student_id}/onboarding`. Edit questions and their conditions through the demo admin API. The student keeps the question tree they started with. Branching uses stored answers and deterministic rules. An LLM could draft copy for review.
+
 SQLite preserves the clock, stage, and notification history across restarts. One enrollment per student ID. Parent links expire after seven days. By default, three reminders go out before the next due check escalates to the CRO. Demo admin routes and the mock outbox are for local use. Run `python -m unittest discover -s tests -v` to verify the HTTP flows.

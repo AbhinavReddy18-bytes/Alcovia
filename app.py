@@ -1,4 +1,5 @@
 import asyncio
+from html import escape
 import logging
 import os
 from contextlib import asynccontextmanager, suppress
@@ -12,6 +13,8 @@ from typing_extensions import Annotated
 
 from onboarding import EventConflict
 from parent_flow import FormUnavailable, LoginTooEarly, ParentFlow, StudentNotFound
+
+from questions import Key, QuestionConflict, QuestionFlow, QuestionTree
 
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 Phone = Annotated[str, StringConstraints(pattern=r"^\+[1-9][0-9]{7,14}$")]
@@ -42,6 +45,11 @@ class ReminderSettings(BaseModel):
         return self
 
 
+class QuestionAnswer(BaseModel):
+    question_id: Key
+    value: Key
+
+
 class AdvanceClock(BaseModel):
     minutes: int = Field(ge=1, le=31 * 1440)
 
@@ -54,6 +62,8 @@ def create_app(database=None):
         os.environ.get("ALCOVIA_APK_URL", "https://example.com/alcovia-demo.apk"),
     )
 
+    questions = QuestionFlow(onboarding)
+
     async def reminders():
         while True:
             try:
@@ -65,6 +75,7 @@ def create_app(database=None):
     @asynccontextmanager
     async def lifespan(_app):
         onboarding.initialize()
+        questions.initialize()
         worker = asyncio.create_task(reminders())
         try:
             yield
@@ -120,6 +131,58 @@ def create_app(database=None):
             raise HTTPException(status_code=404, detail="Student not found.") from error
         except LoginTooEarly as error:
             raise HTTPException(status_code=409, detail="The parent form must be submitted first.") from error
+
+    @api.get("/demo/admin/question-tree")
+    def question_tree():
+        return questions.config()
+
+    @api.put("/demo/admin/question-tree")
+    def update_question_tree(tree: QuestionTree):
+        return questions.config(tree)
+
+    def question_progress(student_id, answer=None):
+        try:
+            result = questions.progress(student_id, answer)
+        except QuestionConflict as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        if result is None:
+            raise HTTPException(status_code=404, detail="Student not found.")
+        return result
+
+    @api.get("/demo/app/students/{student_id}/questions")
+    def current_question(student_id: str):
+        return question_progress(student_id)
+
+    @api.post("/demo/app/students/{student_id}/questions")
+    def answer_question(student_id: str, answer: QuestionAnswer):
+        return question_progress(student_id, (answer.question_id, answer.value))
+
+    def render_question(result):
+        question = result["question"]
+        if question is None:
+            body = "<h1>Onboarding complete</h1>"
+        else:
+            options = "".join(
+                f'<p><label><input type="radio" name="value" required value="{escape(option["value"])}">'
+                f'{escape(option["label"])}</label></p>' for option in question["options"]
+            )
+            body = (
+                f'<h1>{escape(question["prompt"])}</h1><form method="post">'
+                f'<input type="hidden" name="question_id" value="{escape(question["id"])}">'
+                f'{options}<button type="submit">Continue</button></form>'
+            )
+        return HTMLResponse(
+            '<!doctype html><html lang="en"><meta charset="utf-8"><title>Alcovia onboarding</title>'
+            f"<main>{body}</main></html>", headers={"Cache-Control": "no-store"}
+        )
+
+    @api.get("/demo/app/students/{student_id}/onboarding", response_class=HTMLResponse)
+    def open_questions(student_id: str):
+        return render_question(question_progress(student_id))
+
+    @api.post("/demo/app/students/{student_id}/onboarding", response_class=HTMLResponse)
+    def submit_question(student_id: str, question_id: Annotated[Key, Form()], value: Annotated[Key, Form()]):
+        return render_question(question_progress(student_id, (question_id, value)))
 
     def render_form(token, data=None):
         try:

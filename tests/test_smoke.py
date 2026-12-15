@@ -221,3 +221,55 @@ class OnboardingSmokeTest(unittest.TestCase):
                 snapshot = request(base, path)[1]
                 self.assertEqual(snapshot["enrollment"]["stage"], "awaiting_in_app_onboarding")
                 self.assertEqual(len(snapshot["notifications"]), 6)
+
+    def test_adaptive_questions_branch_and_preserve_in_progress_tree(self):
+        trial = {
+            "event_id": "questions-trial", "student_id": "questions-student",
+            "parent_email": "parent@example.com", "parent_phone": "+15551234567",
+            "cro_email": "cro@example.com",
+        }
+
+        def start_student(base, student_id):
+            event = dict(trial, event_id=student_id, student_id=student_id)
+            self.assertEqual(request(base, "/demo/admin/trials", event)[0], 200)
+            outbox = request(base, f"/demo/admin/students/{student_id}")[1]["notifications"]
+            link = next(row["link"] for row in outbox if row["channel"] == "sms")
+            self.assertEqual(request(base, link, {"student_name": "Demo"}, form=True)[0], 200)
+            self.assertEqual(request(base, f"/demo/app/students/{student_id}/first-login", {})[0], 200)
+
+        def answer(base, path, question_id, value):
+            return request(base, path, {"question_id": question_id, "value": value})
+
+        with tempfile.TemporaryDirectory() as folder:
+            database = Path(folder) / "questions.sqlite3"
+            first = "/demo/app/students/questions-student/questions"
+            config = "/demo/admin/question-tree"
+            with server(database) as base:
+                start_student(base, "questions-student")
+                page = "/demo/app/students/questions-student/onboarding"
+                self.assertIn("competitive exam", request(base, page)[1])
+                self.assertEqual(answer(base, first, "exam_goal", "plan")[0], 409)
+                result = answer(base, first, "exam", "no")[1]
+                self.assertEqual(result["question"]["id"], "interest")
+                self.assertEqual(answer(base, first, "exam_goal", "plan")[0], 409)
+                self.assertEqual(answer(base, first, "exam", "yes")[0], 409)
+                tree = request(base, config)[1]
+                tree["questions"][1]["when"] = {"missing": "yes"}
+                self.assertEqual(request(base, config, tree, method="PUT")[0], 422)
+                tree["questions"][1]["when"] = {"exam": "yes"}
+                tree["questions"][0]["prompt"] = "Are you preparing for an exam this year?"
+                tree["questions"][2]["prompt"] = "What interest should we start with?"
+                self.assertEqual(request(base, config, tree, method="PUT")[0], 200)
+            with server(database) as base:
+                self.assertEqual(request(base, first)[1], result)
+                self.assertEqual(answer(base, first, "exam", "no")[1], result)
+                self.assertEqual(answer(base, first, "interest", "habits")[1],
+                                 {"completed": True, "question": None})
+                enrollment = request(base, "/demo/admin/students/questions-student")[1]["enrollment"]
+                self.assertEqual(enrollment["stage"], "onboarded")
+                start_student(base, "exam-student")
+                second = "/demo/app/students/exam-student/questions"
+                self.assertEqual(request(base, second)[1]["question"]["prompt"], tree["questions"][0]["prompt"])
+                self.assertEqual(answer(base, second, "exam", "yes")[1]["question"]["id"], "exam_goal")
+                self.assertEqual(answer(base, second, "exam_goal", "plan")[1]["question"]["prompt"],
+                                 tree["questions"][2]["prompt"])
