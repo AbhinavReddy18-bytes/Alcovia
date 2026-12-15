@@ -1,9 +1,9 @@
 # Alcovia
 
-Run locally with Python 3.9+.
+Run locally with Python 3.11 or 3.13 (CI uses 3.11).
 
 ```sh
-python3 -m venv .venv
+python3.11 -m venv .venv  # use python3.13 if you installed 3.13
 source .venv/bin/activate
 pip install -r requirements.txt
 ALCOVIA_DEMO_START=2026-12-15T18:00:00+05:30 uvicorn app:app --no-access-log
