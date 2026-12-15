@@ -25,7 +25,9 @@ class Admin:
                 "SELECT e.student_id, e.stage, COALESCE(t.entered_at, unixepoch(e.created_at)) AS entered_at, "
                 "p.student_id IS NOT NULL AS paused, "
                 "CASE WHEN f.submitted_at IS NULL AND f.escalated_at IS NOT NULL THEN 'Parent form escalated' "
-                "WHEN i.first_login_at IS NULL AND i.escalated_at IS NOT NULL THEN 'First login escalated' END AS attention "
+                "WHEN i.first_login_at IS NULL AND i.escalated_at IS NOT NULL THEN 'First login escalated' "
+                "WHEN EXISTS (SELECT 1 FROM outbox o WHERE o.student_id = e.student_id "
+                "AND o.status = 'mock_failed') THEN 'Notification delivery failed' END AS attention "
                 "FROM enrollments e LEFT JOIN stage_times t USING(student_id) "
                 "LEFT JOIN paused_students p USING(student_id) LEFT JOIN parent_forms f USING(student_id) "
                 "LEFT JOIN install_followups i USING(student_id) ORDER BY e.created_at DESC, e.student_id"
@@ -99,6 +101,9 @@ def page(now, rows, details, settings, tree, feedback):
     if details:
         student = details["enrollment"]["student_id"]
         identifier = f'<input type="hidden" name="student" value="{escape(student)}">'
+        attempts = {}
+        for attempt in details.get("delivery_attempts", []):
+            attempts.setdefault(attempt["message_id"], []).append(attempt)
         notifications = []
         for item in details["notifications"]:
             link = item["link"]
@@ -106,10 +111,19 @@ def page(now, rows, details, settings, tree, feedback):
             if link and (link.startswith("/parent/") or link.startswith("https://")):
                 target = f'<a href="{escape(link)}">Open link</a>'
             status = item["status"].replace("_", " ").title()
+            trail = "".join(
+                f'<li>{time_label(attempt["attempted_at"])} · {escape(attempt["outcome"])}'
+                f'{": " + escape(attempt["detail"]) if attempt["detail"] else ""}</li>'
+                for attempt in attempts.get(item["id"], [])
+            )
+            if trail:
+                status = f"{escape(status)}<ul>{trail}</ul>"
+            else:
+                status = escape(status)
             template = item["template"].replace("_", " ").title()
             notifications.append(
                 f'<tr><td>{escape(template)}</td><td>{escape(item["recipient_role"])} · {escape(item["channel"])}</td>'
-                f'<td>{escape(item["recipient"])}</td><td>{escape(status)}</td>'
+                f'<td>{escape(item["recipient"])}</td><td>{status}</td>'
                 f'<td>{escape(item["created_at"])} UTC</td><td>{target}</td></tr>'
             )
         selected = next((row for row in rows if row["student_id"] == student), None)

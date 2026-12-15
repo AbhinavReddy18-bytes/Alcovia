@@ -2,6 +2,7 @@ import hashlib
 import secrets
 from contextlib import closing
 
+from delivery import MockDelivery, SCHEMA as DELIVERY_SCHEMA
 from onboarding import Onboarding
 from reminders import eligible_time, utc_now
 
@@ -79,11 +80,12 @@ class ParentFlow(Onboarding):
         super().__init__(database)
         self.initial_time = initial_time
         self.apk_url = apk_url
+        self.delivery = MockDelivery(self)
 
     def initialize(self):
         super().initialize()
         with closing(self.connect()) as connection, connection:
-            connection.executescript(SCHEMA)
+            connection.executescript(SCHEMA + DELIVERY_SCHEMA)
             connection.execute("BEGIN IMMEDIATE")
             if self.initial_time is not None:
                 connection.execute(
@@ -221,6 +223,7 @@ class ParentFlow(Onboarding):
                         (now, number, student_id),
                     )
             self.send_install_followups(connection, now, config)
+            self.delivery.process(connection, now)
             return now
 
     def send_install_followups(self, connection, now, config):
@@ -283,6 +286,7 @@ class ParentFlow(Onboarding):
                 "UPDATE outbox SET status = 'cancelled' WHERE student_id = ? "
                 "AND template LIKE 'app_download%' AND status = 'scheduled'", (student_id,),
             )
+            self.delivery.cancel_retries(connection, student_id, ("app_download%", "install_reminder%"))
             return {"recorded": True, "first_login_at": now}
 
     def parent_form(self, token, data=None):
@@ -310,6 +314,7 @@ class ParentFlow(Onboarding):
                 "UPDATE outbox SET status = 'cancelled' WHERE student_id = ? "
                 "AND template LIKE 'parent_onboarding%' AND status = 'scheduled'", (student_id,),
             )
+            self.delivery.cancel_retries(connection, student_id, ("parent_onboarding%", "parent_form_reminder%"))
             parent = next(row["recipient"] for row in self.contacts(connection, student_id) if row["channel"] == "sms")
             config = self.config(connection)
             delivery = eligible_time(now, config["start_minute"], config["end_minute"])

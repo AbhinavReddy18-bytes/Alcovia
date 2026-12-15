@@ -48,6 +48,12 @@ class ReminderSettings(BaseModel):
         return self
 
 
+class MockDeliveryRule(BaseModel):
+    channel: Literal["email", "sms"]
+    recipient: Identifier
+    failures: int = Field(ge=0, le=100)
+
+
 class QuestionAnswer(BaseModel):
     question_id: Key
     value: Key
@@ -112,7 +118,13 @@ def create_app(database=None):
         snapshot = onboarding.snapshot(student_id)
         if snapshot is None:
             raise HTTPException(status_code=404, detail="Student not found.")
+        snapshot["delivery_attempts"] = onboarding.delivery.attempts(student_id)
         return snapshot
+
+    @api.put("/demo/admin/mock-delivery")
+    def mock_delivery(rule: MockDeliveryRule):
+        onboarding.delivery.set_rule(rule.channel, rule.recipient, rule.failures)
+        return {"configured": True}
 
     @api.get("/demo/admin/reminder-settings")
     def reminder_settings():
@@ -146,6 +158,8 @@ def create_app(database=None):
     def admin_panel(student: Optional[str] = None, feedback: str = ""):
         now, rows = admin.pipeline()
         details = onboarding.snapshot(student) if student else None
+        if details:
+            details["delivery_attempts"] = onboarding.delivery.attempts(student)
         if student and details is None:
             feedback = "Student not found."
         return HTMLResponse(page(now, rows, details, onboarding.settings(), questions.config(), feedback),
